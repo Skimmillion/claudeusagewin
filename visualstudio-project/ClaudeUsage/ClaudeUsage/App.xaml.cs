@@ -190,8 +190,12 @@ public partial class App : System.Windows.Application
         // Error backoff
         if (_consecutiveErrors > 0)
         {
-            var backoff = (int)(PollError * Math.Pow(2, Math.Min(_consecutiveErrors - 1, 4)));
-            return Math.Min(backoff, MaxBackoff);
+            var backoff = Math.Min((int)(PollError * Math.Pow(2, Math.Min(_consecutiveErrors - 1, 4))), MaxBackoff);
+            // A 429 tells us exactly how long to stay away; polling earlier only extends the block.
+            var retryAfter = UsageApiService.LastRetryAfterSeconds;
+            if (retryAfter.HasValue)
+                backoff = Math.Max(backoff, Math.Min(retryAfter.Value + 5, 3600));
+            return backoff;
         }
 
         // Idle mode

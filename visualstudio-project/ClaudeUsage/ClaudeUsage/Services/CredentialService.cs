@@ -219,6 +219,7 @@ public class CredentialService
             {
                 var error = await response.Content.ReadAsStringAsync();
                 System.Diagnostics.Debug.WriteLine($"Token refresh failed: {response.StatusCode} - {error}");
+                DiagLog.Write($"token refresh failed: {(int)response.StatusCode} {(error.Length > 300 ? error[..300] : error)}");
                 return null;
             }
 

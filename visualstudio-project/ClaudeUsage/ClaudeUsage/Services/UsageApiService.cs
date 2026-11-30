@@ -30,8 +30,10 @@ public class UsageApiService
             {
                 version = TryGetVersionFromProcess("wsl", "claude --version");
             }
+            version ??= TryGetVersionFromVsCodeExtensions();
 
             _cachedClaudeCodeVersion = version ?? "2.1.100";
+            DiagLog.Write($"Claude Code version for User-Agent: {_cachedClaudeCodeVersion}{(version == null ? " (fallback)" : "")}");
             System.Diagnostics.Debug.WriteLine($"Claude Code version detected: {_cachedClaudeCodeVersion}");
         }
         catch
@@ -101,11 +103,57 @@ public class UsageApiService
         return null;
     }
 
+    private static string Truncate(string s, int max) =>
+        s.Length <= max ? s : s[..max] + "…";
+
+    /// <summary>Seconds the server asked us to wait after the last 429; null when the last fetch was not rate limited.</summary>
+    public static int? LastRetryAfterSeconds { get; private set; }
+
+    private static int? GetRetryAfterSeconds(HttpResponseMessage response)
+    {
+        var ra = response.Headers.RetryAfter;
+        if (ra == null) return null;
+        if (ra.Delta.HasValue) return (int)Math.Ceiling(ra.Delta.Value.TotalSeconds);
+        if (ra.Date.HasValue) return Math.Max(0, (int)Math.Ceiling((ra.Date.Value - DateTimeOffset.UtcNow).TotalSeconds));
+        return null;
+    }
+
+    /// <summary>
+    /// Claude Code installed only as the VS Code extension has no `claude` on PATH;
+    /// take the version from the newest anthropic.claude-code-X.Y.Z-* extension folder.
+    /// </summary>
+    private static string? TryGetVersionFromVsCodeExtensions()
+    {
+        try
+        {
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            Version? best = null;
+            foreach (var root in new[] { ".vscode", ".vscode-insiders", ".cursor", ".windsurf" })
+            {
+                var dir = System.IO.Path.Combine(home, root, "extensions");
+                if (!System.IO.Directory.Exists(dir)) continue;
+                foreach (var ext in System.IO.Directory.GetDirectories(dir, "anthropic.claude-code-*"))
+                {
+                    var m = System.Text.RegularExpressions.Regex.Match(
+                        System.IO.Path.GetFileName(ext), @"^anthropic\.claude-code-(\d+\.\d+\.\d+)");
+                    if (m.Success && Version.TryParse(m.Groups[1].Value, out var v) && (best == null || v > best))
+                        best = v;
+                }
+            }
+            return best?.ToString();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public static async Task<UsageData?> GetUsageAsync()
     {
         var token = await CredentialService.GetAccessTokenAsync();
         if (string.IsNullOrEmpty(token))
         {
+            DiagLog.Write($"no access token (credentials: {CredentialService.GetCredentialsPath() ?? "not found"})");
             return null;
         }
 
@@ -127,6 +175,7 @@ public class UsageApiService
 
                 if (response.IsSuccessStatusCode)
                 {
+                    LastRetryAfterSeconds = null;
                     var json = await response.Content.ReadAsStringAsync();
                     System.Diagnostics.Debug.WriteLine($"API Response: {json}");
                     return JsonSerializer.Deserialize<UsageData>(json);
@@ -136,9 +185,22 @@ public class UsageApiService
                 var errorBody = await response.Content.ReadAsStringAsync();
                 System.Diagnostics.Debug.WriteLine(
                     $"API Error (attempt {attempt + 1}/{MaxRetries + 1}): {response.StatusCode} - {errorBody}");
+                var retryAfter = response.Headers.RetryAfter?.ToString();
+                DiagLog.Write(
+                    $"usage API {statusCode} (attempt {attempt + 1}/{MaxRetries + 1}, UA claude-code/{claudeVersion}" +
+                    (retryAfter != null ? $", retry-after {retryAfter}" : "") +
+                    $"): {Truncate(errorBody, 500)}");
 
-                // Retry on 429 (rate limit) or 5xx (server error)
-                if ((statusCode == 429 || statusCode >= 500) && attempt < MaxRetries)
+                // 429: do not retry in a burst — the server names the wait in Retry-After,
+                // and every early request extends the block. Let the poll timer wait it out.
+                if (statusCode == 429)
+                {
+                    LastRetryAfterSeconds = GetRetryAfterSeconds(response) ?? 300;
+                    return null;
+                }
+
+                // Retry on 5xx (server error)
+                if (statusCode >= 500 && attempt < MaxRetries)
                 {
                     var delay = TimeSpan.FromSeconds(Math.Pow(2, attempt)); // 1s, 2s, 4s, 8s, 16s
                     System.Diagnostics.Debug.WriteLine($"Retrying in {delay.TotalSeconds}s...");
@@ -153,6 +215,7 @@ public class UsageApiService
                 System.Diagnostics.Debug.WriteLine(
                     $"Exception in GetUsageAsync (attempt {attempt + 1}/{MaxRetries + 1}): {ex.Message}");
                 System.Diagnostics.Debug.WriteLine($"Stack trace: {ex.StackTrace}");
+                DiagLog.Write($"usage API exception (attempt {attempt + 1}/{MaxRetries + 1}): {ex.GetType().Name}: {ex.Message}");
 
                 // Only retry transient transport failures. A JsonException (or any
                 // non-network error) means the request SUCCEEDED but we mis-parsed —
