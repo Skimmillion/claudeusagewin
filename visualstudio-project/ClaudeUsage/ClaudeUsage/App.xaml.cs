@@ -72,8 +72,9 @@ public partial class App : System.Windows.Application
         _refreshTimer.Tick += async (s, args) => await AdaptivePoll();
         _refreshTimer.Start();
 
-        // Initial data fetch
+        // Initial data fetch; then let the first tick respect any backoff it produced
         await RefreshUsageData();
+        _refreshTimer.Interval = TimeSpan.FromSeconds(CalculatePollInterval());
 
         // Check for updates (non-blocking)
         await UpdateService.CheckForUpdateAsync();
@@ -192,9 +193,11 @@ public partial class App : System.Windows.Application
         {
             var backoff = Math.Min((int)(PollError * Math.Pow(2, Math.Min(_consecutiveErrors - 1, 4))), MaxBackoff);
             // A 429 tells us exactly how long to stay away; polling earlier only extends the block.
-            var retryAfter = UsageApiService.LastRetryAfterSeconds;
-            if (retryAfter.HasValue)
-                backoff = Math.Max(backoff, Math.Min(retryAfter.Value + 5, 3600));
+            if (UsageApiService.BlockedUntilLocal is DateTime until)
+            {
+                var wait = (int)Math.Ceiling((until - DateTime.Now).TotalSeconds) + 5;
+                backoff = Math.Max(backoff, Math.Min(wait, 3605));
+            }
             return backoff;
         }
 
@@ -635,9 +638,24 @@ public partial class App : System.Windows.Application
 
         var usage = await UsageApiService.GetUsageAsync();
 
+        if (usage == null && UsageApiService.LastCallSkipped)
+        {
+            // No request was sent (too soon, or the server asked us to wait):
+            // keep showing the last data; only say why when there is none yet.
+            if (_lastUsageData == null && UsageApiService.BlockedUntilLocal is DateTime until)
+                _notifyIcon!.Text = $"Claude Usage - {LocalizationService.T("failed_to_fetch")}\n429, {until:HH:mm}";
+            return;
+        }
+
         if (usage == null)
         {
             _consecutiveErrors++;
+            // Rate limited but we have data: keep the gauge, note when it will refresh.
+            if (_lastUsageData != null && UsageApiService.BlockedUntilLocal is DateTime blockedUntil)
+            {
+                _notifyIcon!.Text = $"Claude Usage {_lastUpdated:HH:mm}\n429, {blockedUntil:HH:mm}";
+                return;
+            }
             UpdateTrayIconError();
             _notifyIcon!.Text = $"Claude Usage - {LocalizationService.T("failed_to_fetch")}";
             return;

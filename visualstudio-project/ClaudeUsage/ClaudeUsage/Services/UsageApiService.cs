@@ -148,8 +148,56 @@ public class UsageApiService
         }
     }
 
+    // Every caller (timer, hook "task_complete", tray menu, refresh button) goes
+    // through this gate, so a busy Claude Code session cannot hammer the endpoint.
+    private static readonly TimeSpan MinRequestSpacing = TimeSpan.FromSeconds(60);
+    private static DateTime _lastRequestUtc = DateTime.MinValue;
+    private static DateTime _blockedUntilUtc = LoadBlockedUntil();
+
+    // Survives restarts: restarting the app must not knock on a blocked endpoint.
+    private static readonly string BlockFile = System.IO.Path.Combine(
+        System.IO.Path.GetDirectoryName(DiagLog.LogPath)!, "blocked-until.txt");
+
+    private static DateTime LoadBlockedUntil()
+    {
+        try
+        {
+            var path = System.IO.Path.Combine(
+                System.IO.Path.GetDirectoryName(DiagLog.LogPath)!, "blocked-until.txt");
+            if (System.IO.File.Exists(path)
+                && DateTime.TryParse(System.IO.File.ReadAllText(path).Trim(), null,
+                    System.Globalization.DateTimeStyles.RoundtripKind, out var t))
+                return t.ToUniversalTime();
+        }
+        catch { }
+        return DateTime.MinValue;
+    }
+
+    private static void SaveBlockedUntil()
+    {
+        try
+        {
+            System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(BlockFile)!);
+            System.IO.File.WriteAllText(BlockFile, _blockedUntilUtc.ToString("o"));
+        }
+        catch { }
+    }
+
+    /// <summary>When the server's rate-limit block ends, or null when not blocked.</summary>
+    public static DateTime? BlockedUntilLocal =>
+        _blockedUntilUtc > DateTime.UtcNow ? _blockedUntilUtc.ToLocalTime() : null;
+
+    /// <summary>True when the last GetUsageAsync returned null without asking the server.</summary>
+    public static bool LastCallSkipped { get; private set; }
+
     public static async Task<UsageData?> GetUsageAsync()
     {
+        var now = DateTime.UtcNow;
+        LastCallSkipped = now < _blockedUntilUtc || now - _lastRequestUtc < MinRequestSpacing;
+        if (LastCallSkipped)
+            return null;
+        _lastRequestUtc = now;
+
         var token = await CredentialService.GetAccessTokenAsync();
         if (string.IsNullOrEmpty(token))
         {
@@ -196,6 +244,8 @@ public class UsageApiService
                 if (statusCode == 429)
                 {
                     LastRetryAfterSeconds = GetRetryAfterSeconds(response) ?? 300;
+                    _blockedUntilUtc = DateTime.UtcNow.AddSeconds(LastRetryAfterSeconds.Value);
+                    SaveBlockedUntil();
                     return null;
                 }
 
