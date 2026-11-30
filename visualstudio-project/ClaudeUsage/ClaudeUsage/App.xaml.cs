@@ -142,8 +142,15 @@ public partial class App : System.Windows.Application
     {
         _liveWidget?.UpdateSessions(sessions, expandedId);
 
-        if (sessions.Count == 0)
-            _liveWidget?.HideWithAnimation();
+        // Respect the user's choice: a widget hidden from the tray menu or by the
+        // hotkey stays hidden until the user shows it again.
+        var userHidden = StartupHelper.GetHookSetting("WidgetVisible") == "0";
+
+        if (sessions.Count == 0 || userHidden)
+        {
+            if (_liveWidget?.IsVisible == true)
+                _liveWidget.HideWithAnimation();
+        }
         else if (_liveWidget?.IsVisible != true)
             _liveWidget?.ShowWithAnimation();
 
